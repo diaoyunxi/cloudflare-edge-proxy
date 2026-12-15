@@ -78,6 +78,42 @@ function shouldPreserveMethod(statusCode) {
   return REDIRECT_PRESERVE_METHOD_CODES.includes(statusCode);
 }
 
+/** 判定 IPv4 地址是否属于内网/保留段。 */
+function isPrivateIPv4(address) {
+  const parts = address.split('.').map(Number);
+  // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8,
+  // 169.254.0.0/16, 0.0.0.0/8, 100.64.0.0/10 (CGNAT)
+  return (
+    parts[0] === 10 ||
+    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+    (parts[0] === 192 && parts[1] === 168) ||
+    parts[0] === 127 ||
+    (parts[0] === 169 && parts[1] === 254) ||
+    parts[0] === 0 ||
+    (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127)
+  );
+}
+
+/**
+ * 把 IPv4-mapped IPv6 地址还原成 IPv4 文本。
+ * 支持 "::ffff:127.0.0.1" 与 "::ffff:7f00:1" 两种写法；否则返回 null。
+ * 这类地址在内核里会直接连到对应的 IPv4 地址，必须按 IPv4 规则判定，
+ * 否则 "::ffff:169.254.169.254" 之类的写法可绕过 SSRF 检查 (CWE-918)。
+ */
+function ipv4FromMapped(address) {
+  const dotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(address);
+  if (dotted) {
+    return dotted.slice(1).join('.');
+  }
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
+  if (hex) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+  }
+  return null;
+}
+
 // ==================== 主服务器 ====================
 
 const server = http.createServer(async (req, res) => {
@@ -171,22 +207,20 @@ const server = http.createServer(async (req, res) => {
     let resolvedIp = null;
     let resolvedFamily = 4;
     try {
-      const addrs = await dns.lookup(target.hostname, { all: true });
+      // URL.hostname 对 IPv6 字面量会带方括号（如 "[::1]"），而 dns.lookup
+      // 不认方括号，会直接 ENOTFOUND，导致所有 IPv6 目标被误拒。去掉方括号
+      // 的同时必须补上 IPv4-mapped IPv6 判定，否则 "::ffff:127.0.0.1" 会
+      // 被现有 IPv6 规则当成公网地址放行。
+      const lookupHost = target.hostname.replace(/^\[|\]$/g, '');
+      const addrs = await dns.lookup(lookupHost, { all: true });
       const isPrivate = addrs.some(({ address }) => {
         if (net.isIPv4(address)) {
-          const parts = address.split('.').map(Number);
-          // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16
-          return (
-            parts[0] === 10 ||
-            (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-            (parts[0] === 192 && parts[1] === 168) ||
-            parts[0] === 127 ||
-            (parts[0] === 169 && parts[1] === 254) ||
-            parts[0] === 0
-          );
+          return isPrivateIPv4(address);
         }
         // IPv6: block loopback, link-local, unique-local, multicast
         if (net.isIPv6(address)) {
+          const mapped = ipv4FromMapped(address);
+          if (mapped) return isPrivateIPv4(mapped);
           return (
             address === '::1' ||
             address.startsWith('fe80') ||
