@@ -7,6 +7,7 @@ compatibility_date = "2024-01-01"
 
 # 环境变量配置（在 Cloudflare Dashboard → Workers → Settings → Variables 中配置）：
 #   RELAY_URL        - 中继服务器地址（可选，当直连失败时回退使用）
+#   RELAY_AUTH_TOKEN - 中继服务器的 AUTH_TOKEN（可选，中继开启鉴权时必填）
 #   CF_API_TOKEN     - Cloudflare API 令牌（用于自动更新）
 #   CF_ACCOUNT_ID    - Cloudflare 账户 ID（用于自动更新）
 #   CF_SCRIPT_NAME   - Worker 脚本名称（用于自动更新）

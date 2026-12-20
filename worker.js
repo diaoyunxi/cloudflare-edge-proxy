@@ -24,7 +24,7 @@
 
 const CONFIG = {
   /** 当前版本号 */
-  VERSION: 'v1.5.0',
+  VERSION: 'v1.6.0',
   /** GitHub 仓库（用于自动更新） */
   GITHUB_REPO: 'diaoyunxi/cloudflare-edge-proxy',
   /** 代理请求超时时间（毫秒），降低到 10s 避免长时间阻塞边缘节点 */
@@ -48,8 +48,25 @@ const CONFIG = {
  * 如需为特定网站启用 eval，请在 CSP 中添加 'unsafe-eval' 并限制 script-src 'self'到可信域名
  */
 const PROXY_CSP = "default-src * 'unsafe-inline' data: blob:; " +
-  "script-src 'self'*; " +
+  "script-src 'self'; " +
   "frame-ancestors 'self'";
+
+/** 生成 URL-safe base64 nonce，用于放行本工具注入的内联拦截脚本。
+ *  保留 script-src 'self' 的 XSS 约束，不重新引入 'unsafe-inline'。 */
+function generateNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode.apply(null, bytes))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** 带 nonce 的 CSP；无 nonce 时退回基础 CSP（非 HTML 响应不需要注入脚本）。 */
+function buildProxyCsp(nonce) {
+  if (!nonce) return PROXY_CSP;
+  return "default-src * 'unsafe-inline' data: blob:; " +
+    "script-src 'self' 'nonce-" + nonce + "'; " +
+    "frame-ancestors 'self'";
+}
 
 // 从 CONFIG 中导出常用引用，保持兼容
 const CURRENT_VERSION = CONFIG.VERSION;
@@ -174,14 +191,20 @@ function validateRelayUrl(urlStr) {
   // 禁止 localhost
   if (host === 'localhost') return false;
 
-  // 禁止 IPv6 回环和内网
-  if (host === '::1' || host === '[::1]') return false;
-  if (host.startsWith('fc') || host.startsWith('fd')) return false; // IPv6 ULA
-  if (host.startsWith('fe80')) return false; // IPv6 链路本地
-  if (host.startsWith('::ffff:')) return false; // IPv4-mapped IPv6
-
-  // 去除 IPv6 方括号
+  // 去除 IPv6 方括号：URL.hostname 对字面量返回 "[fc00::1]" 这样的带括号形式，
+  // 之前在 host 上做 startsWith('fc'/'fe80'/'::ffff:') 永远不成立。
   const cleanHost = host.replace(/^\[|\]$/g, '');
+
+  // IPv6：只放行全局单播 2000::/3（首位 2/3），其余（回环、ULA、链路本地、
+  // 组播、IPv4-mapped）一律拒绝，避免绕过下面的 IPv4 检查。
+  if (cleanHost.includes(':')) {
+    // 解析首个 hextet；只有 2000–3fff（2000::/3）才是全局单播。
+    // 仅检查首位字符会把 [2::1]、[3::1] 这类非全局地址误放行。
+    const first = cleanHost.split(':')[0];
+    if (!/^[0-9a-f]{1,4}$/i.test(first)) return false;
+    const hextet = parseInt(first, 16);
+    if (hextet < 0x2000 || hextet > 0x3fff) return false;
+  }
 
   // 禁止 IPv4 内网地址
   if (/^127\./.test(cleanHost)) return false;
@@ -218,8 +241,8 @@ function escapeHtml(str) {
  * @param {string} baseUrl - 基准 URL（用于解析相对路径）
  * @returns {Promise<string>} 重写后的 HTML
  */
-async function rewriteHtml(html, baseUrl) {
-  const injectScript = getInjectedScript(baseUrl);
+async function rewriteHtml(html, baseUrl, nonce) {
+  const injectScript = getInjectedScript(baseUrl, nonce);
 
   /** 重写单个 URL 属性值，返回 null 表示无需重写 */
   function rewriteUrlAttr(val) {
@@ -317,8 +340,10 @@ async function rewriteHtml(html, baseUrl) {
 
   // 创建临时 Response 供 HTMLRewriter 处理
   const tempResponse = new Response(html, {
-    'Referrer-Policy': 'strict-origin-when-cross-origin',
-    headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+    },
   });
   const transformed = rewriter.transform(tempResponse);
   let result = await transformed.text();
@@ -350,8 +375,8 @@ function rewriteCss(css, baseUrl) {
 }
 
 /** 生成注入到代理页面的客户端脚本 */
-function getInjectedScript(baseUrl) {
-  return `<script>
+function getInjectedScript(baseUrl, nonce) {
+  return `<script${nonce ? ` nonce="${nonce}"` : ''}>
 (function(){
   var BASE_URL = ${JSON.stringify(baseUrl)};
   var PROXY = '/proxy/';
@@ -510,7 +535,7 @@ function getInjectedScript(baseUrl) {
 
 // ==================== 响应头处理 ====================
 
-function cleanHeaders(headers) {
+function cleanHeaders(headers, nonce) {
   const h = new Headers(headers);
   h.delete('X-Frame-Options');
   h.delete('Content-Security-Policy');
@@ -525,7 +550,7 @@ function cleanHeaders(headers) {
   h.delete('Strict-Transport-Security');
   // 添加基本 CSP 头，限制代理页面的脚本来源，防止恶意脚本执行
   // 允许加载外部资源（代理必需），但限制 frame-ancestors 仅允许自身嵌入
-  h.set('Content-Security-Policy', PROXY_CSP);
+  h.set('Content-Security-Policy', buildProxyCsp(nonce));
   return h;
 }
 
@@ -537,14 +562,14 @@ function cleanHeaders(headers) {
  * @param {string} finalUrl - 最终 URL（用于重写相对路径）
  * @returns {Promise<Response>}
  */
-async function processResponse(response, finalUrl) {
+async function processResponse(response, finalUrl, nonce) {
   const contentType = response.headers.get('Content-Type') || '';
-  const newHeaders = cleanHeaders(response.headers);
+  const newHeaders = cleanHeaders(response.headers, nonce);
 
   // ---- HTML ----
   if (contentType.includes('text/html')) {
     let html = await response.text();
-    html = await rewriteHtml(html, finalUrl);
+    html = await rewriteHtml(html, finalUrl, nonce);
     newHeaders.set('Content-Type', 'text/html; charset=utf-8');
     return new Response(html, {
       status: response.status,
@@ -738,14 +763,37 @@ async function directFetch(targetUrl, request) {
   const timeoutId = setTimeout(() => controller.abort(), CONFIG.PROXY_TIMEOUT_MS);
 
   try {
-    const resp = await fetch(targetUrl, {
+    // 禁用自动重定向：'follow' 会在 Worker 内部跟随到内网地址，绕过
+    // validateRelayUrl。逐跳手动跟随，每一跳都重新做 SSRF 校验。
+    const opts = {
       method: request.method,
       headers: reqHeaders,
       body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body,
-      redirect: 'follow',
+      redirect: 'manual',
       signal: controller.signal,
-    });
-    return resp;
+    };
+    let currentUrl = targetUrl;
+    for (let hop = 0; hop <= 5; hop++) {
+      if (!validateRelayUrl(currentUrl)) {
+        return new Response('Blocked: redirect to internal or invalid URL', { status: 403 });
+      }
+      const resp = await fetch(currentUrl, opts);
+      const location = resp.headers.get('Location');
+      if (![301, 302, 303, 307, 308].includes(resp.status) || !location) {
+        try { resp.__finalUrl = currentUrl; } catch { /* 不可扩展时回退到 resp.url */ }
+        return resp;
+      }
+      try {
+        currentUrl = new URL(location, currentUrl).href;
+      } catch {
+        return new Response('Blocked: invalid redirect location', { status: 403 });
+      }
+      if (resp.status === 303 && opts.method !== 'GET' && opts.method !== 'HEAD') {
+        opts.method = 'GET';
+        opts.body = undefined;
+      }
+    }
+    return new Response('Blocked: too many redirects', { status: 508 });
   } finally {
     clearTimeout(timeoutId);
   }
@@ -762,7 +810,7 @@ async function directFetch(targetUrl, request) {
  * @param {string} relayUrl - 中继服务器地址
  * @returns {Promise<Response>}
  */
-async function relayFetch(targetUrl, request, relayUrl) {
+async function relayFetch(targetUrl, request, relayUrl, env) {
   // 【严重缺陷修复】SSRF 防护：验证目标 URL 不是内网地址
   if (!validateRelayUrl(targetUrl)) {
     return new Response('Blocked: target URL is internal or invalid', { status: 403 });
@@ -776,20 +824,76 @@ async function relayFetch(targetUrl, request, relayUrl) {
     'X-Original-Method': request.method,
   };
 
+  // relay-server.js 支持 AUTH_TOKEN 鉴权（?token= 或 X-Relay-Token 头）。
+  // 此前 Worker 没有发送令牌的入口，中继一旦开启鉴权，回退请求一律 403。
+  if (env?.RELAY_AUTH_TOKEN) {
+    // 明文 HTTP 会把令牌暴露给网络观察者并被重放，必须要求 HTTPS
+    let relayProto;
+    try { relayProto = new URL(relayUrl).protocol; } catch { relayProto = ''; }
+    if (relayProto !== 'https:') {
+      return new Response('Blocked: relay auth token requires an HTTPS relay URL', { status: 403 });
+    }
+    relayHeaders['X-Relay-Token'] = env.RELAY_AUTH_TOKEN;
+  }
+
   // 透传 Content-Type
   const contentType = request.headers.get('Content-Type');
   if (contentType) {
     relayHeaders['Content-Type'] = contentType;
   }
 
-  const response = await fetch(relayTarget, {
-    method: request.method,
-    headers: relayHeaders,
-    body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body,
-    redirect: 'follow',
-  });
-
-  return response;
+  // 与 directFetch 一样加超时，避免中继挂起时长期占用边缘节点（CWE-400）
+  const controller = new AbortController();
+  let timeoutId = null;
+  const releaseTimer = () => { if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null; } };
+  timeoutId = setTimeout(() => controller.abort(), CONFIG.PROXY_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(relayTarget, {
+      method: request.method,
+      headers: relayHeaders,
+      body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body,
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } catch (e) {
+    releaseTimer();
+    throw e;
+  }
+  // fetch resolve 只代表拿到响应头；停滞的响应体仍需在超时后中止。
+  // 用包装流把 timer 的生命周期延续到 body 读完或被取消。
+  if (!response.body) {
+    releaseTimer();
+    return response;
+  }
+  try {
+    const reader = response.body.getReader();
+    const wrapped = new ReadableStream({
+      async pull(ctrl) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) { releaseTimer(); ctrl.close(); }
+          else ctrl.enqueue(value);
+        } catch (e) {
+          releaseTimer();
+          ctrl.error(e);
+        }
+      },
+      cancel(reason) {
+        releaseTimer();
+        controller.abort();
+        return reader.cancel(reason);
+      },
+    });
+    return new Response(wrapped, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } catch (e) {
+    releaseTimer();
+    return response;
+  }
 }
 
 /**
@@ -799,7 +903,7 @@ async function relayFetch(targetUrl, request, relayUrl) {
  * @param {Object} env - 环境变量
  * @returns {Promise<Response>}
  */
-async function proxyRequest(targetUrl, request, env) {
+async function proxyRequest(targetUrl, request, env, nonce) {
   const relayUrl = env?.RELAY_URL || '';
 
   // 验证 URL
@@ -835,7 +939,7 @@ async function proxyRequest(targetUrl, request, env) {
 
   // 如果直接获取成功且不是边缘错误
   if (directResponse && !isCloudflareEdgeError(directResponse.status)) {
-    const finalUrl = directResponse.url || targetUrl;
+    const finalUrl = directResponse.__finalUrl || directResponse.url || targetUrl;
     const contentType = directResponse.headers.get('Content-Type') || '';
 
     // 【一般问题修复】仅对 2xx 状态码的 HTML 响应执行 rewriteHtml，
@@ -843,9 +947,9 @@ async function proxyRequest(targetUrl, request, env) {
     if (contentType.includes('text/html') && directResponse.status >= 200 && directResponse.status < 300) {
       try {
         const body = await directResponse.text();
-        const newHeaders = cleanHeaders(directResponse.headers);
+        const newHeaders = cleanHeaders(directResponse.headers, nonce);
         newHeaders.set('Content-Type', 'text/html; charset=utf-8');
-        const rewritten = await rewriteHtml(body, finalUrl);
+        const rewritten = await rewriteHtml(body, finalUrl, nonce);
         return new Response(rewritten, {
           status: directResponse.status,
           headers: newHeaders,
@@ -859,7 +963,7 @@ async function proxyRequest(targetUrl, request, env) {
 
     // 非 HTML 内容，直接处理
     try {
-      return await processResponse(directResponse, finalUrl);
+      return await processResponse(directResponse, finalUrl, nonce);
     } catch (err) {
       // 【严重缺陷 3.5 修复】错误信息脱敏，不对外暴露内部细节
       console.error('processResponse failed:', err);
@@ -872,10 +976,10 @@ async function proxyRequest(targetUrl, request, env) {
 
   if (relayUrl) {
     try {
-      const relayResponse = await relayFetch(targetUrl, request, relayUrl);
+      const relayResponse = await relayFetch(targetUrl, request, relayUrl, env);
       if (relayResponse.ok || (relayResponse.status < 520 && relayResponse.status !== 0)) {
         const finalUrl = targetUrl;
-        return await processResponse(relayResponse, finalUrl);
+        return await processResponse(relayResponse, finalUrl, nonce);
       }
     } catch (err) {
       // 【严重缺陷 3.5 修复】中继失败时脱敏处理
@@ -1082,6 +1186,7 @@ async function checkForUpdate(env) {
       { name: 'CF_ACCOUNT_ID', type: 'inherit' },
       { name: 'CF_SCRIPT_NAME', type: 'inherit' },
       { name: 'RELAY_URL', type: 'inherit' },
+      { name: 'RELAY_AUTH_TOKEN', type: 'inherit' },
       { name: 'PROXY_API_KEY', type: 'inherit' },
       { name: 'RATE_LIMIT', type: 'inherit' },
     ],
@@ -1283,6 +1388,7 @@ export default {
       return new Response(JSON.stringify({
         status: 'OK',
         version: CURRENT_VERSION,
+        relayConfigured: !!env?.RELAY_URL,
         update: updateInfo,
         timestamp: new Date().toISOString(),
       }), {
@@ -1333,7 +1439,12 @@ export default {
         try {
           const targetObj = new URL(targetUrl);
           const params = new URLSearchParams(url.search);
+          // 只有 ?key= 真的充当了代理认证凭据时才剥离；认证被禁用或由
+          // X-Proxy-Key 头提供时，目标 URL 自身的 key 参数必须原样转发。
+          const authViaQuery = !!env?.PROXY_API_KEY &&
+            !request.headers.get('X-Proxy-Key') && url.searchParams.has('key');
           params.forEach((value, key) => {
+            if (key === 'key' && authViaQuery) return;
             targetObj.searchParams.append(key, value);
           });
           targetUrl = targetObj.href;
@@ -1345,7 +1456,7 @@ export default {
       // 【优化】记录访问日志
       logProxyAccess(request, targetUrl, 0, request.method);
 
-      return proxyRequest(targetUrl, request, env);
+      return proxyRequest(targetUrl, request, env, generateNonce());
     }
 
     // 404
