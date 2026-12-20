@@ -763,12 +763,19 @@ async function directFetch(targetUrl, request) {
   const timeoutId = setTimeout(() => controller.abort(), CONFIG.PROXY_TIMEOUT_MS);
 
   try {
+    // 请求体是只能消费一次的 ReadableStream。逐跳跟随重定向时若直接复用
+    // request.body，307/308 的第二跳会因流已被第一跳锁定/消费而失败或发出空
+    // body；先缓冲成字节，每一跳用新副本重建 body（303 转 GET 后丢弃）。
+    let cachedBody = null;
+    if (!['GET', 'HEAD'].includes(request.method) && request.body) {
+      cachedBody = await request.arrayBuffer();
+    }
     // 禁用自动重定向：'follow' 会在 Worker 内部跟随到内网地址，绕过
     // validateRelayUrl。逐跳手动跟随，每一跳都重新做 SSRF 校验。
     const opts = {
       method: request.method,
       headers: reqHeaders,
-      body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body,
+      body: cachedBody ? cachedBody.slice(0) : undefined,
       redirect: 'manual',
       signal: controller.signal,
     };
@@ -791,6 +798,8 @@ async function directFetch(targetUrl, request) {
       if (resp.status === 303 && opts.method !== 'GET' && opts.method !== 'HEAD') {
         opts.method = 'GET';
         opts.body = undefined;
+      } else if (cachedBody) {
+        opts.body = cachedBody.slice(0);
       }
     }
     return new Response('Blocked: too many redirects', { status: 508 });

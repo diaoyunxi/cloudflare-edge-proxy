@@ -165,6 +165,35 @@ test("directFetch 逐跳校验重定向目标", async () => {
   assert.equal(calls.length, 1, "不能继续请求内网重定向目标");
 });
 
+test("307 重定向逐跳跟随不会复用已消费的请求体", async () => {
+  const c = load();
+  const calls = [];
+  c.fetch = async (u, opts) => {
+    // 模拟真实 fetch：构造 Request 时锁定并消费 body 流
+    let bodyText = null;
+    let bodyError = "";
+    if (opts.body) {
+      try { bodyText = await new Response(opts.body).text(); }
+      catch (e) { bodyError = String(e); }
+    }
+    calls.push({ u, method: opts.method, bodyText, bodyError });
+    if (calls.length === 1) {
+      return new Response(null, {
+        status: 307, headers: { Location: "https://example.com/next" },
+      });
+    }
+    return new Response("ok", { status: 200 });
+  };
+  const req = new Request("https://p.example/x", { method: "POST", body: "payload=123" });
+  const res = await c.directFetch("https://example.com/", req);
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 2, "应跟随一跳重定向");
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[1].method, "POST", "307 必须保持原始方法");
+  assert.equal(calls[1].bodyError, "", `第二跳不应复用已锁定的 body: ${calls[1].bodyError}`);
+  assert.equal(calls[1].bodyText, "payload=123", "307 必须完整重发请求体");
+});
+
 test("processResponse 把同一 nonce 传给 rewriteHtml", async () => {
   const c = load();
   const res = await c.processResponse(
