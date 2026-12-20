@@ -788,7 +788,10 @@ async function directFetch(targetUrl, request) {
       } catch {
         return new Response('Blocked: invalid redirect location', { status: 403 });
       }
-      if (resp.status === 303 && opts.method !== 'GET' && opts.method !== 'HEAD') {
+      // 浏览器/Fetch 标准对 301、302、303 的非 GET/HEAD 请求统一转 GET 并丢弃 body；
+      // 此前只处理 303，301/302 会带着已消费过的 request.body 继续请求，
+      // 既与浏览器语义不一致，也会在复用流时抛错。307/308 保留原方法与请求体。
+      if ([301, 302, 303].includes(resp.status) && opts.method !== 'GET' && opts.method !== 'HEAD') {
         opts.method = 'GET';
         opts.body = undefined;
       }

@@ -165,6 +165,28 @@ test("directFetch 逐跳校验重定向目标", async () => {
   assert.equal(calls.length, 1, "不能继续请求内网重定向目标");
 });
 
+test("directFetch 在 301/302 重定向后把 POST 改为 GET", async () => {
+  const c = load();
+  const calls = [];
+  c.fetch = (u, opts) => {
+    // directFetch 会在跳转间修改同一个 opts 对象，这里保存快照
+    calls.push({ u, method: opts.method, body: opts.body, redirect: opts.redirect });
+    if (calls.length === 1) {
+      return Promise.resolve(new Response(null, {
+        status: 302, headers: { Location: "https://example.com/next" },
+      }));
+    }
+    return Promise.resolve(new Response("ok", { status: 200 }));
+  };
+  const req = new Request("https://p.example/x", { method: "POST", body: "payload" });
+  const res = await c.directFetch("https://example.com/", req);
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[1].method, "GET", "301/302 后不应继续用 POST");
+  assert.equal(calls[1].body, undefined, "重定向后必须丢弃请求体");
+});
+
 test("processResponse 把同一 nonce 传给 rewriteHtml", async () => {
   const c = load();
   const res = await c.processResponse(
