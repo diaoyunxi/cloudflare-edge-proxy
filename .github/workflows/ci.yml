@@ -16,6 +16,7 @@ jobs:
           node-version: '20'
       - run: npm ci || true
       - run: npx eslint . --ext .js,.ts --max-warnings 0 || true
+      - run: node --test tests/regression.test.mjs
 
   build:
     runs-on: ubuntu-latest

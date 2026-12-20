@@ -14,11 +14,18 @@ const CODE = fs.readFileSync(new URL("worker.js", ROOT), "utf8")
   .replace(/^export default \{/m, "globalThis.__worker = {");
 const PKG = JSON.parse(fs.readFileSync(new URL("package.json", ROOT), "utf8"));
 
-function load() {
+function load(opts = {}) {
+  // 受控定时器：可手动推进，验证超时逻辑而不真的等待数秒
+  const timers = opts.controlledTimers ? new Map() : null;
+  let seq = 0;
+  const setT = timers
+    ? (fn) => { const id = ++seq; timers.set(id, fn); return id; }
+    : setTimeout;
+  const clearT = timers ? (id) => timers.delete(id) : clearTimeout;
   const ctx = vm.createContext({
-    console, setTimeout, clearTimeout, AbortController, URL, URLSearchParams,
+    console, setTimeout: setT, clearTimeout: clearT, AbortController, URL, URLSearchParams,
     TextEncoder, Headers, Request, Response, FormData, Blob, Map, Set, Date, Math, JSON,
-    Promise, Uint8Array,
+    Promise, Uint8Array, ReadableStream,
     crypto: {
       subtle: { digest: async () => new ArrayBuffer(32) },
       getRandomValues: (a) => crypto.randomFillSync(a),
@@ -34,6 +41,8 @@ function load() {
   });
   vm.runInContext(CODE, ctx, { filename: "worker.js" });
   ctx.get = (name) => vm.runInContext(name, ctx);
+  ctx.fireTimers = () => { for (const fn of [...(timers ? timers.values() : [])]) fn(); };
+  ctx.timerCount = () => (timers ? timers.size : 0);
   return ctx;
 }
 
@@ -80,7 +89,8 @@ test("认证 ?key= 参数不转发给目标网站", async () => {
   const target = "https://example.com/page";
   let seenUrl = null;
   c.proxyRequest = (u) => { seenUrl = u; return Promise.resolve(new Response("ok")); };
-  await workerFetch(c, `https://proxy.example/proxy/${c.encodeUrl(target)}?key=SECRET&a=1`);
+  await workerFetch(c, `https://proxy.example/proxy/${c.encodeUrl(target)}?key=SECRET&a=1`,
+    { PROXY_API_KEY: "SECRET" });
   assert.ok(seenUrl.includes("a=1"));
   assert.ok(!new URL(seenUrl).searchParams.has("key"));
 });
@@ -92,8 +102,9 @@ test("relayFetch 带超时 signal", async () => {
     usedSignal = !!(opts && opts.signal);
     return Promise.resolve(new Response("ok"));
   };
-  await c.relayFetch("https://example.com/", new Request("https://p.example/x"),
+  const res = await c.relayFetch("https://example.com/", new Request("https://p.example/x"),
     "https://relay.example/fetch?url=");
+  await res.text();
   assert.ok(usedSignal);
 });
 
@@ -101,8 +112,9 @@ test("配置了 RELAY_AUTH_TOKEN 时向中继发送令牌", async () => {
   const c = load();
   let headers = null;
   c.fetch = (_u, opts) => { headers = opts.headers; return Promise.resolve(new Response("ok")); };
-  await c.relayFetch("https://example.com/", new Request("https://p.example/x"),
+  const res = await c.relayFetch("https://example.com/", new Request("https://p.example/x"),
     "https://relay.example/fetch?url=", { RELAY_AUTH_TOKEN: "relay-secret" });
+  await res.text();
   assert.equal(headers["X-Relay-Token"], "relay-secret");
 });
 
@@ -113,4 +125,113 @@ test("版本号与 package.json 一致，/health 回显中继配置状态", asyn
   const body = await res.json();
   assert.equal(body.relayConfigured, true);
   assert.ok(!JSON.stringify(body).includes("https://r.example"), "不应回显中继地址");
+});
+
+// ---------------- AI 评审意见回归 ----------------
+
+test("script-src 指令本身必须含注入脚本用的 nonce", () => {
+  const c = load();
+  const csp = c.get("buildProxyCsp")("abc123");
+  const scriptSrc = csp.split(";").map(s => s.trim()).find(s => s.startsWith("script-src"));
+  assert.ok(scriptSrc, "CSP 必须有 script-src 指令");
+  assert.match(scriptSrc, /'nonce-abc123'/, "nonce 不能只放在 default-src 等其它指令");
+  assert.match(c.getInjectedScript("https://example.com/", "abc123"), /<script nonce="abc123">/);
+});
+
+test("缩写的非全局 IPv6 地址被拒绝", () => {
+  const c = load();
+  for (const u of ["http://[2::1]/", "http://[3::1]/", "http://[1fff::1]/", "http://[4000::1]/"]) {
+    assert.equal(c.validateRelayUrl(u), false, `${u} 不在 2000::/3`);
+  }
+  assert.equal(c.validateRelayUrl("http://[2000::1]/"), true);
+  assert.equal(c.validateRelayUrl("http://[3fff::1]/"), true);
+});
+
+test("directFetch 逐跳校验重定向目标", async () => {
+  const c = load();
+  const calls = [];
+  c.fetch = (u, opts) => {
+    calls.push(u);
+    assert.equal(opts.redirect, "manual", "必须禁用自动重定向");
+    if (calls.length === 1) {
+      return Promise.resolve(new Response(null, {
+        status: 302, headers: { Location: "http://127.0.0.1/admin" },
+      }));
+    }
+    return Promise.resolve(new Response("ok", { status: 200 }));
+  };
+  const res = await c.directFetch("https://example.com/", new Request("https://p.example/x"));
+  assert.equal(res.status, 403, "重定向到内网地址必须被拦截");
+  assert.equal(calls.length, 1, "不能继续请求内网重定向目标");
+});
+
+test("processResponse 把同一 nonce 传给 rewriteHtml", async () => {
+  const c = load();
+  const res = await c.processResponse(
+    new Response("<html><body>hi</body></html>", {
+      status: 200, headers: { "Content-Type": "text/html" },
+    }), "https://example.com/", "n0nce");
+  const html = await res.text();
+  assert.ok(html.includes('<script nonce="n0nce">'), "注入脚本必须匹配 CSP nonce");
+});
+
+test("启用了中继令牌时拒绝明文 HTTP 中继地址", async () => {
+  const c = load();
+  const res = await c.relayFetch("https://example.com/", new Request("https://p.example/x"),
+    "http://relay.example/fetch?url=", { RELAY_AUTH_TOKEN: "secret" });
+  assert.equal(res.status, 403);
+});
+
+test("自动更新上传的 bindings 保留 RELAY_AUTH_TOKEN", () => {
+  assert.match(CODE, /name:\s*'RELAY_AUTH_TOKEN',\s*type:\s*'inherit'/);
+});
+
+test("未启用认证时目标自带的 key 参数应被转发", async () => {
+  const c = load();
+  const target = "https://example.com/page";
+  let seenUrl = null;
+  c.proxyRequest = (u) => { seenUrl = u; return Promise.resolve(new Response("ok")); };
+  await workerFetch(c, `https://proxy.example/proxy/${c.encodeUrl(target)}?key=abc&a=1`);
+  assert.equal(new URL(seenUrl).searchParams.get("key"), "abc");
+});
+
+test("认证由头提供时目标自带的 key 参数应被转发", async () => {
+  const c = load();
+  const target = "https://example.com/page";
+  let seenUrl = null;
+  c.proxyRequest = (u) => { seenUrl = u; return Promise.resolve(new Response("ok")); };
+  const req = new Request(`https://proxy.example/proxy/${c.encodeUrl(target)}?key=abc&a=1`);
+  req.headers.set("X-Proxy-Key", "SECRET");
+  await c.__worker.fetch(req, { PROXY_API_KEY: "SECRET" }, { waitUntil() {} });
+  assert.equal(new URL(seenUrl).searchParams.get("key"), "abc");
+});
+
+test("超时定时器会主动中止停滞的中继请求", async () => {
+  const c = load({ controlledTimers: true });
+  let aborted = false;
+  c.fetch = (_u, opts) => new Promise((_resolve, reject) => {
+    opts.signal.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")); });
+  });
+  const p = c.relayFetch("https://example.com/", new Request("https://p.example/x"),
+    "https://relay.example/fetch?url=");
+  assert.equal(c.timerCount(), 1, "必须安排一个超时定时器");
+  c.fireTimers();
+  await assert.rejects(p, /aborted/);
+  assert.equal(aborted, true, "受控定时器推进后必须触发 abort");
+  assert.equal(c.timerCount(), 0);
+});
+
+test("中继响应体读完前不清除超时定时器", async () => {
+  const c = load({ controlledTimers: true });
+  c.fetch = () => Promise.resolve(new Response("stream-body", { status: 200 }));
+  const res = await c.relayFetch("https://example.com/", new Request("https://p.example/x"),
+    "https://relay.example/fetch?url=");
+  assert.equal(c.timerCount(), 1, "只拿到响应头时不能清除定时器");
+  await res.text();
+  assert.equal(c.timerCount(), 0, "响应体完成后才释放定时器");
+});
+
+test("CI 会运行回归测试", () => {
+  const ci = fs.readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  assert.match(ci, /node --test tests\/regression\.test\.mjs/);
 });
