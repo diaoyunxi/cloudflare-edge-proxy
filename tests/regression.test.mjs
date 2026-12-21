@@ -84,6 +84,26 @@ test("IPv6 内网/回环/mapped 地址不通过 SSRF 校验", () => {
   assert.equal(c.validateRelayUrl("http://[2606:4700::1111]/"), true);
 });
 
+test("保留/基准测试地址段不通过 SSRF 校验，公网边界不被误拦", () => {
+  const c = load();
+  for (const u of [
+    "http://100.64.0.1/", "http://100.127.255.254/",
+    "http://192.0.0.1/", "http://192.0.2.1/",
+    "http://198.18.0.1/", "http://198.51.100.1/",
+    "http://203.0.113.1/", "http://224.0.0.1/", "http://240.0.0.1/",
+    "http://255.255.255.255/",
+  ]) {
+    assert.equal(c.validateRelayUrl(u), false, `${u} 不应被放行`);
+  }
+  for (const u of [
+    "http://100.63.255.254/", "http://100.128.0.1/",
+    "http://192.0.3.1/", "http://198.51.101.1/", "http://203.0.114.1/",
+    "http://223.255.255.255/", "https://example.com/",
+  ]) {
+    assert.equal(c.validateRelayUrl(u), true, `${u} 不应被误拦`);
+  }
+});
+
 test("认证 ?key= 参数不转发给目标网站", async () => {
   const c = load();
   const target = "https://example.com/page";

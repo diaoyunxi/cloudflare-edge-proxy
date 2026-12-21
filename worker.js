@@ -213,6 +213,16 @@ function validateRelayUrl(urlStr) {
   if (/^169\.254\./.test(cleanHost)) return false;
   if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(cleanHost)) return false;
   if (/^0\./.test(cleanHost)) return false; // 0.0.0.0/8
+  // 运营商级 NAT、IETF 协议专用/文档/基准测试段、组播与保留段同样不是公网目标，
+  // 与仓库内 relay-server.js 的 IPv4 判定保持一致，避免只拦 RFC1918 留下 SSRF 缺口。
+  if (/^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(cleanHost)) return false; // 100.64.0.0/10
+  if (/^192\.0\.(0|2)\./.test(cleanHost)) return false;          // 192.0.0.0/24、192.0.2.0/24
+  if (/^198\.(18|19)\./.test(cleanHost)) return false;            // 198.18.0.0/15
+  if (/^198\.51\.100\./.test(cleanHost)) return false;            // TEST-NET-2
+  if (/^203\.0\.113\./.test(cleanHost)) return false;             // TEST-NET-3
+  const octets = cleanHost.split('.').map(Number);
+  if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)
+      && octets[0] >= 224) return false;                        // 组播 224/4 与保留 240/4
 
   return true;
 }
